@@ -13,8 +13,8 @@ namespace GuardEverything
     {
         private const uint Unblockable = 2, GuardUpAnyFacing = 3;
 
-        // every resource object of the game: its class, its path and how often it is used (0 = let go)
-        private const int ResourcePath = 0x0C, ResourceUses = 0x5C, PathLength = 0x50;
+        // every resource object of the game: its class, its path, how often it is used (0 = let go) and its state (bit 0 = read completely)
+        private const int ResourcePath = 0x0C, ResourceUses = 0x5C, ResourceState = 0x64, PathLength = 0x50;
         private const long CollisionClass = 0x33E9CE8;
         // a collision file and its attack list
         private const int CollisionMoves = 168, CollisionAttacks = 184;
@@ -86,6 +86,10 @@ namespace GuardEverything
             public string Path, Species;
             public double NextTry, GiveUp;
             public bool Done;
+            public bool Again;      // it was done, and the game asked for it once more: every other file goes first
+            public ChangedAttack Sample;    // one attack that was changed in it. When that one is gone, the file was loaded anew
+            public bool Retry;      // no attacks were found at the last look: only some of these per call
+            public bool Empty;      // it was read completely and had 0 attacks at the last look. Believed the second time
         }
 
         private readonly Dictionary<long, Collision> _collisions = new();
@@ -97,7 +101,19 @@ namespace GuardEverything
         private void AddCollision(long address, string path, string species, double at)
         {
             if (_collisionAt.TryGetValue(path, out long old) && old != address) DropCollision(old);
-            if (_collisions.TryGetValue(address, out var c)) { if (c.Path != path) _collisionAt.Remove(c.Path); }
+            if (_collisions.TryGetValue(address, out var c))
+            {
+                bool same = c.Path == path;
+                if (!same) _collisionAt.Remove(c.Path);
+                c.Retry &= same;
+                c.Again = same && (c.Again || c.Done) && (c.Sample == null || StillOurs(c.Sample));      // loaded anew: its attacks wait like those of a new file
+                if (same && !c.Done && (Mem.Read<uint>(address + ResourceState) & 1) != 0)
+                {
+                    c.GiveUp = at + 30;     // it waits already and can be read: asking for it again must not put it off
+                    c.Empty = false;
+                    return;
+                }
+            }
             else
             {
                 if (_collisions.Count >= 2048) DropCollision(_collisions.Values.MinBy(x => x.GiveUp).Address);
@@ -107,7 +123,7 @@ namespace GuardEverything
             c.Species = species;
             c.NextTry = at + 1;         // the file is still being read when the loader tells about it
             c.GiveUp = at + 30;
-            c.Done = false;
+            c.Done = c.Empty = false;
             _collisionAt[path] = address;
         }
 
@@ -118,7 +134,7 @@ namespace GuardEverything
 
         private void ScanAgain()
         {
-            foreach (var c in _collisions.Values) c.Done = false;
+            foreach (var c in _collisions.Values) c.Done = c.Again = false;
         }
 
         /// <summary>Which species are here, and their collision files if the loader's event for them was missed.</summary>
@@ -166,26 +182,61 @@ namespace GuardEverything
         private readonly HashSet<string> _leftWritten = new();
         private int _attacksChanged;
 
-        /// <summary>One file per call, so the work is spread over the frames.</summary>
+        private const int MostLooks = 8;        // files per call. A look at one without attacks costs next to nothing
+        private const int MostRetries = 4;      // of them files without attacks at the last look, so that these never keep the others waiting
+
+        /// <summary>The attack list is not there yet; it is there and has no attacks; it was gone through.</summary>
+        private enum Look { NotThere, Empty, Listed }
+
+        /// <summary>The big monsters (em) go first, then the small ones (ems), then the files that were done before.</summary>
+        private static int Rank(Collision c) => (c.Again ? 2 : 0) + (c.Species[2] == 's' ? 1 : 0);
+
+        private static bool GoesBefore(Collision a, Collision b) => Rank(a) != Rank(b) ? Rank(a) < Rank(b) : a.NextTry < b.NextTry;
+
+        private Collision NextCollision(double now, bool retries)
+        {
+            Collision next = null;
+            foreach (var c in _collisions.Values)
+                if (!c.Done && now >= c.NextTry && (retries || !c.Retry) && (next == null || GoesBefore(c, next)) && _species.ContainsValue(c.Species)) next = c;
+            return next;
+        }
+
+        /// <summary>One file with attacks per call, so the work is spread over the frames. Files without attacks do not use up the turn.</summary>
         private void ChangeNextCollision(double now)
         {
             if (_scanAgain) { _scanAgain = false; PutBack("the settings changed"); }
-            foreach (var c in _collisions.Values)
+            for (int looks = 0, retries = 0; looks < MostLooks; looks++)
             {
-                if (c.Done || now < c.NextTry || !_species.ContainsValue(c.Species)) continue;
-                if (!IsResource(c.Address, CollisionClass, c.Path)) DropCollision(c.Address);
-                else if (ChangeAttacks(c) || now > c.GiveUp) c.Done = true;
-                else c.NextTry = now + 1;
-                return;
+                var c = NextCollision(now, retries < MostRetries);
+                if (c == null) return;
+                if (c.Retry) retries++;
+                if (!IsResource(c.Address, CollisionClass, c.Path)) { DropCollision(c.Address); continue; }
+                Look look = ChangeAttacks(c);
+                bool sure = look == Look.Listed || (look == Look.Empty && c.Empty);
+                if (sure || now > c.GiveUp)
+                {
+                    c.Done = true;
+                    c.Retry = c.Empty = false;
+                    if (look == Look.Listed) return;
+                    continue;
+                }
+                c.Empty = look == Look.Empty;
+                c.Retry = true;
+                c.NextTry = now + 1;
             }
         }
 
-        /// <summary>False when the attack list is not there yet.</summary>
-        private bool ChangeAttacks(Collision c)
+        /// <summary>The file is read completely and its list has 0 attacks. The state is read first, so a list that is filled later does not count.</summary>
+        private static bool HasNoAttacks(Collision c, long resource) =>
+            (Mem.Read<uint>(c.Address + ResourceState) & 1) != 0 && resource != 0 && Mem.TryRead(resource + ListCount, out uint count) && count == 0;
+
+        private Look ChangeAttacks(Collision c)
         {
             long resource = Mem.Read<long>(c.Address + CollisionAttacks);
-            if (!ReadList(resource, out long list, out int count, out bool monsters)) return false;
-            if (!monsters) return true;
+            if (HasNoAttacks(c, resource)) return Look.Empty;
+            if (!ReadList(resource, out long list, out int count, out bool monsters)) return Look.NotThere;
+            if (!monsters) return Look.Listed;
+            c.Sample = null;
             Dictionary<int, string> names = null;
             int changed = 0, left = 0;
             for (int i = 0; i < count; i++)
@@ -210,11 +261,11 @@ namespace GuardEverything
                     if (_leftWritten.Add(info.ToString())) Write($"LEFT {info}: {info.Why} ({Values(b)})");
                     continue;
                 }
-                if (guard == GuardUpAnyFacing) { _attackInfo[attack] = info; continue; }       // changed before
+                if (guard == GuardUpAnyFacing) { _attackInfo[attack] = info; c.Sample = known; continue; }       // changed before
                 // still used, and still the same attack at the same place
                 if (Mem.Read<uint>(c.Address + ResourceUses) == 0 || Mem.Read<long>(list + i * 8L) != attack) break;
                 if (!Mem.TryWrite(attack + AttackGuard, GuardUpAnyFacing)) { Count("attacks that could not be written"); continue; }
-                _attacks[attack] = new ChangedAttack { Resource = resource, List = list, Attack = attack, Index = i, OwnIndex = own, Value = GuardUpAnyFacing };
+                _attacks[attack] = c.Sample = new ChangedAttack { Resource = resource, List = list, Attack = attack, Index = i, OwnIndex = own, Value = GuardUpAnyFacing };
                 _attackInfo[attack] = info;
                 _leftInfo.TryRemove(attack, out _);
                 if (LogOn) Write($"CHANGED {info}: guard type {guard} -> {GuardUpAnyFacing} ({Values(b)})");
@@ -222,7 +273,7 @@ namespace GuardEverything
             }
             _attacksChanged += changed;
             if (changed + left > 0) Write($"FILE {c.Path}: {count} attacks, {changed} changed, {left} unblockable ones left as they are");
-            return true;
+            return Look.Listed;
         }
 
         /// <summary>An attack list. False when it is not loaded; monsters = it belongs to monsters.</summary>

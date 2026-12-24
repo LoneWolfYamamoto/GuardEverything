@@ -1,4 +1,4 @@
-# Guard Everything (GuardEverything) 1.0.0
+# Guard Everything (GuardEverything) 1.0.1
 
 With the Guard Up skill, you can guard the attacks of every monster that cannot be guarded in the game: novas, beams, big slams and even pins.
 

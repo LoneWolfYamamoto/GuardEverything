@@ -25,7 +25,7 @@ namespace GuardEverything
         public string Name => ModName;
         public string Author => "LoneWolfYamamoto";
 
-        private const string Ver = "1.0.0";
+        private const string Ver = "1.0.1";
         private const uint GameBuild421810 = 0x66D13CB6;    // the time stamp in the header of the only supported executable
 
         private Config _config = new();

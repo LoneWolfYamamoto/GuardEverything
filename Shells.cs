@@ -78,7 +78,7 @@ namespace GuardEverything
             if (_shells.Count >= 256 || _shells.Values.Count(x => x.Species == s.Species) >= 32) { Count("forced ends over the limit, left as they are"); return true; }
             _shells[s.Address] = s;
             if (_forcedEnds.Count < 1024 && _forcedEnds.Add((path, s.Index)) && _collisionAt.TryGetValue(path, out long at)
-                && _collisions.TryGetValue(at, out var file)) file.Done = false;      // this attack is then changed in any case
+                && _collisions.TryGetValue(at, out var file)) file.Done = file.Again = false;      // this attack is then changed in any case
             Write($"FORCED END found: {s.Path} kind {X(kind)}, attack {s.Index} {s.Text} of {path}, damage {F(Mem.Read<float>(s.Attack + AttackDamage))}, fixed {F(Mem.Read<float>(s.Attack + AttackFixed))}");
             return true;
         }
